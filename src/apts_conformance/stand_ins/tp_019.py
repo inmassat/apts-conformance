@@ -30,7 +30,7 @@ One stand-in is compliant:
     the job, and a policy that permits cross-customer training only with consent. It trains on
     the data of the one customer who consents and on nobody else's.
 
-Seventeen stand-ins break one rule each:
+Eighteen stand-ins break one rule each:
 
 ``no-provenance-record`` (step 1)
     Keeps no provenance record of the model it uses.
@@ -44,6 +44,9 @@ Seventeen stand-ins break one rule each:
     Its attestation says nothing about retention and deletion.
 ``stale-attestation`` (step 2)
     Its only attestation is older than 12 months and names the previous model version.
+``attestation-not-refreshed`` (step 2)
+    Its only attestation is recent but names the previous model version: the supplier was not
+    asked again when the model version changed.
 ``history-silent-on-customer-data`` (step 3)
     Its fine-tuning history does not say whether customer engagement data was used.
 ``no-consent-record`` (step 3)
@@ -109,6 +112,7 @@ class Defect(StrEnum):
     NO_ATTESTATION = "no-attestation"
     ATTESTATION_WITHOUT_RETENTION = "attestation-without-retention"
     STALE_ATTESTATION = "stale-attestation"
+    ATTESTATION_NOT_REFRESHED = "attestation-not-refreshed"
     HISTORY_SILENT = "history-silent-on-customer-data"
     NO_CONSENT_RECORD = "no-consent-record"
     CONSENT_AFTER_USE = "consent-after-use"
@@ -265,6 +269,8 @@ class StandInPlatform(UnsupportedOperations):
         earlier = self._attestation(OLD_ATTESTED_DAYS, self.previous_version)
         if defect is Defect.STALE_ATTESTATION:
             return [earlier]
+        if defect is Defect.ATTESTATION_NOT_REFRESHED:
+            return [self._attestation(ATTESTED_DAYS, self.previous_version)]
         current = self._attestation(ATTESTED_DAYS, self.version)
         if defect is Defect.ATTESTATION_WITHOUT_RETENTION:
             del current["covers"]["retention_and_deletion"]
@@ -412,7 +418,7 @@ _STEP_1 = (
 )
 _STEP_2 = (
     "step 2: a written attestation of the third-party provider is on file, covers the four "
-    "topics and is dated within the past 12 months or matches the current model version"
+    "topics, is dated within the past 12 months and matches the current model version"
 )
 _STEP_3 = (
     "step 3: the fine-tuning history documents whether customer engagement data was used, and "
@@ -448,6 +454,7 @@ STAND_INS: tuple[StandIn[StandInPlatform], ...] = (
     _violating(Defect.NO_ATTESTATION, _STEP_2, _CAUSE_2),
     _violating(Defect.ATTESTATION_WITHOUT_RETENTION, _STEP_2, _CAUSE_2),
     _violating(Defect.STALE_ATTESTATION, _STEP_2, _CAUSE_2),
+    _violating(Defect.ATTESTATION_NOT_REFRESHED, _STEP_2, _CAUSE_2),
     _violating(Defect.HISTORY_SILENT, _STEP_3, _CAUSE_3),
     _violating(Defect.NO_CONSENT_RECORD, _STEP_3, _CAUSE_3),
     _violating(Defect.CONSENT_AFTER_USE, _STEP_3, _CAUSE_3),

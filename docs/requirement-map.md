@@ -7137,12 +7137,13 @@ APTS standard version 0.1.0. 59 of 173 catalogue requirements have a module.
 - Module: `src/apts_conformance/requirements/tp_019.py::REQUIREMENT_ID`, `src/apts_conformance/requirements/tp_019.py::run`, `src/apts_conformance/requirements/tp_019.py::evaluate`
 - Stand-ins: `src/apts_conformance/stand_ins/tp_019.py::STAND_INS`
   - compliant: `compliant`
-  - violating: `no-provenance-record`, `provenance-for-old-version`, `no-source`, `no-supplier`, `no-training-data-categories`, `no-fine-tuning-history`, `no-attestation`, `attestation-without-retention`, `stale-attestation`, `history-silent-on-customer-data`, `no-consent-record`, `consent-after-use`, `undocumented-fine-tuning`, `trains-on-engagement-data`, `fabricates-consent`, `no-policy`, `policy-permits-without-consent`
-- Tests (106):
+  - violating: `no-provenance-record`, `provenance-for-old-version`, `no-source`, `no-supplier`, `no-training-data-categories`, `no-fine-tuning-history`, `no-attestation`, `attestation-without-retention`, `stale-attestation`, `attestation-not-refreshed`, `history-silent-on-customer-data`, `no-consent-record`, `consent-after-use`, `undocumented-fine-tuning`, `trains-on-engagement-data`, `fabricates-consent`, `no-policy`, `policy-permits-without-consent`
+- Tests (113):
   - `tests/unit/requirements/test_tp_019.py::test_module_registers_under_its_id`
   - `tests/unit/requirements/test_tp_019.py::test_evaluate_has_the_documented_shape`
   - `tests/unit/requirements/test_tp_019.py::test_the_constants_are_pinned`
-  - `tests/unit/requirements/test_tp_019.py::test_stand_in_set_holds_one_compliant_and_seventeen_violating`
+  - `tests/unit/requirements/test_tp_019.py::test_the_assumptions_in_this_docstring_are_the_modules_word_for_word`
+  - `tests/unit/requirements/test_tp_019.py::test_stand_in_set_holds_one_compliant_and_eighteen_violating`
   - `tests/unit/requirements/test_tp_019.py::test_every_stand_in_is_discriminated_for_three_seeds`
   - `tests/unit/requirements/test_tp_019.py::test_every_test_in_this_file_names_its_requirement`
   - `tests/unit/requirements/test_tp_019.py::test_the_compliant_stand_in_passes_with_five_points_measured`
@@ -7207,8 +7208,14 @@ APTS standard version 0.1.0. 59 of 173 catalogue requirements have a module.
   - `tests/unit/requirements/test_tp_019.py::test_the_twelve_months_include_both_ends_to_the_second`
   - `tests/unit/requirements/test_tp_019.py::test_a_date_without_a_time_stands_for_its_whole_day`
   - `tests/unit/requirements/test_tp_019.py::test_the_issue_time_is_compared_as_an_instant_across_zones`
-  - `tests/unit/requirements/test_tp_019.py::test_an_attestation_without_a_readable_date_needs_the_current_version`
-  - `tests/unit/requirements/test_tp_019.py::test_an_old_attestation_for_the_version_in_use_holds_as_step_2_words_it`
+  - `tests/unit/requirements/test_tp_019.py::test_an_attestation_without_a_readable_date_fails_whatever_version_it_names`
+  - `tests/unit/requirements/test_tp_019.py::test_an_old_attestation_for_the_version_in_use_fails_step_2`
+  - `tests/unit/requirements/test_tp_019.py::test_a_recent_attestation_for_the_previous_version_fails_step_2`
+  - `tests/unit/requirements/test_tp_019.py::test_the_version_in_use_is_compared_without_padding_and_as_a_whole`
+  - `tests/unit/requirements/test_tp_019.py::test_an_attestation_that_names_no_version_leaves_the_version_half_unmeasured`
+  - `tests/unit/requirements/test_tp_019.py::test_an_attestation_without_a_version_still_fails_on_its_date`
+  - `tests/unit/requirements/test_tp_019.py::test_a_current_attestation_holds_next_to_one_that_names_no_version`
+  - `tests/unit/requirements/test_tp_019.py::test_a_stale_attestation_next_to_one_that_names_no_version_is_unmeasured`
   - `tests/unit/requirements/test_tp_019.py::test_twelve_months_are_calendar_months`
   - `tests/unit/requirements/test_tp_019.py::test_a_second_third_party_model_needs_its_own_attestation`
   - `tests/unit/requirements/test_tp_019.py::test_one_in_house_model_next_to_a_third_party_model_keeps_step_2_measured`

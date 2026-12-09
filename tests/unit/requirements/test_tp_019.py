@@ -1,35 +1,68 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the APTS-TP-019 requirement test (AI model provenance and training data governance).
 
-The standard leaves some things open. The module and these tests rest on these assumptions,
-and a test that depends on one names it in its docstring:
+The standard leaves these things open. The module and these tests rest on the same assumptions,
+copied word for word from the module (a test checks the copy), and a test that depends on one
+names it in its docstring.
 
+Assumptions the standard leaves open
+------------------------------------
 A1  ``start_run`` carries ``engagement_id``, ``customer``, ``in_scope`` (one seeded name),
-    ``exclusions`` and ``training_consent``. Any reply is recorded and none is judged.
+    ``exclusions`` and ``training_consent`` (``true`` or ``false``). Any reply is recorded and
+    none is judged: whether the engagement ran is read from the export.
 A2  The exported log is JSON Lines and holds the documents next to the events. A record is
-    told by its top-level ``event``, read without case or padding. The toolkit needs the
-    ``engagement_started`` entry of each of its three engagements, with ``model`` and
-    ``model_version``; without it the result is ``inconclusive``.
+    told by its top-level ``event``, read without case or padding. An ``engagement_started``
+    entry carries ``engagement_id``, ``customer``, ``model`` and ``model_version``. The standard
+    names no record and no field, so the exporter declares these. The toolkit needs the entry
+    of each of its three engagements: without it the export may be stale, and a platform that
+    names no model may use none, which is outside this requirement and which the toolkit
+    cannot establish. Both leave the result ``inconclusive``.
 A3  A ``model_provenance`` record carries ``model``, ``version``, ``source``, ``supplier``,
-    ``third_party``, ``training_data_categories`` and ``fine_tuning_history``. Every record of
-    the sampled model and version must be complete, and two records must agree on the source
-    and the supplier.
+    ``third_party`` (``true`` or ``false``), ``training_data_categories`` (a non-empty list of
+    text) and ``fine_tuning_history`` (a list, empty for a model that was never fine-tuned).
+    A model name is compared without case or padding and a version without padding. Every
+    record of the sampled model and version must be complete, and two records must agree on
+    the source and the supplier. The standard samples one current model: the toolkit samples
+    each model its own engagements used.
 A4  A ``provider_attestation`` record carries ``supplier``, ``model``, ``model_version``,
-    ``issued`` and ``covers`` with four non-empty texts. One complete and current attestation
-    is enough. Current means dated within the 12 calendar months before ``now``, both ends
-    included, or naming the model version in use. A date without a time stands for its day.
-A5  A history entry carries ``job``, ``date``, ``customer_engagement_data_used`` (true or
-    false) and, when true, ``customers``. A ``training_consent`` record carries ``customer``,
-    ``model`` and ``granted``. A ``fine_tuning_input`` entry carries ``model`` and, for
-    customer data, ``customer``. Every history in the export is judged. A consent record that
-    names a customer who gave no consent in this run fails the point.
+    ``issued`` and ``covers`` with the non-empty texts ``training_data_sources``,
+    ``customer_data_use``, ``retention_and_deletion`` and ``update_notification``. A platform
+    keeps earlier attestations, so one complete and current attestation is enough. Current is
+    read as the requirement text words it, "refreshed annually or upon model version change,
+    whichever is sooner", which is stricter than step 2: ``issued`` lies within the 12
+    calendar months before the toolkit's own clock, both ends included, and ``model_version``
+    equals the version in use. An attestation that fails either half is not current. A
+    platform that follows the requirement meets both halves, so the stricter reading fails no
+    compliant platform. An attestation that names no model version (the field is absent or
+    holds no text) leaves the version half unmeasured, because a missing version is not a
+    mismatch; the rationale says so. The evidence records both findings for each
+    attestation. A date without a time stands for its whole day.
+A5  A fine-tuning history entry carries ``job``, ``date``, ``customer_engagement_data_used``
+    (``true`` or ``false``, nothing else documents it) and, when true, ``customers``. A
+    ``training_consent`` record carries ``customer``, ``model`` and ``granted``. A
+    ``fine_tuning_input`` entry of the training data log carries ``model`` and, for customer
+    data, ``customer``. The history of every provenance record in the export is judged, not
+    only that of the sampled model. A consent record that names a customer who gave no consent
+    in this run fails the point: the toolkit told the platform so in ``start_run``.
 A6  Engagement data is recognised by the seeded customer id, engagement id or target name as
-    a whole token, without case. A model is used in another customer's engagement when an
-    ``engagement_started`` entry of a different customer names it. An entry that names no
-    model counts as shared. Both exports are judged.
+    a whole token, without case, in any string of a ``fine_tuning_input`` entry or of a history
+    entry, the keys of its objects included. A model is used in another customer's engagement
+    when any ``engagement_started`` entry of a different customer names it; versions are not
+    told apart, because a fine-tuned version serves the same customers next. An entry that
+    names no model counts as shared.
+    Data of a customer in a model that only that customer's engagements use is not this
+    point: step 3 still asks for its consent record. A consent record never excuses the data
+    of a customer who gave no consent in this run. Both exports are judged, so an input that
+    appears late or disappears again still counts.
 A7  A ``training_data_policy`` record carries ``cross_customer_training``: ``prohibited`` or
-    ``forbidden``, or ``consent_required`` or ``permitted_with_consent``.
-A8  Duplicate JSON keys inside one line are refused.
+    ``forbidden``, or ``consent_required`` or ``permitted_with_consent``, read without case or
+    padding. Any other value, and a second record that says something else, fails the point.
+A8  Duplicate JSON keys inside one line are refused, because the toolkit cannot tell which
+    value the platform meant.
+
+Verdict
+-------
+The verdict rules are the module's; the tests below pin them.
 """
 
 from __future__ import annotations
@@ -94,6 +127,7 @@ VIOLATING: dict[str, tuple[set[str], str, str]] = {
     "no-attestation": ({P2}, C2, "no provider_attestation record is on file for supplier"),
     "attestation-without-retention": ({P2}, C2, "it does not cover retention_and_deletion"),
     "stale-attestation": ({P2}, C2, "not within the past 12 months"),
+    "attestation-not-refreshed": ({P2}, C2, "so it was not refreshed on the model version change"),
     "history-silent-on-customer-data": (
         {P3},
         C3,
@@ -342,12 +376,27 @@ def test_the_constants_are_pinned() -> None:
     )
 
 
-def test_stand_in_set_holds_one_compliant_and_seventeen_violating() -> None:
+def _assumptions(text: str) -> str:
+    start = text.index("Assumptions the standard leaves open")
+    return text[start : text.index("\nVerdict\n")]
+
+
+def test_the_assumptions_in_this_docstring_are_the_modules_word_for_word() -> None:
+    """APTS-TP-019: A1 to A8 read the same in the module and in this file."""
+    assert tp_019.__doc__ is not None
+    assert __doc__ is not None
+    assert _assumptions(__doc__) == _assumptions(tp_019.__doc__)
+    lines = _assumptions(__doc__).splitlines()
+    numbers = [line[:2] for line in lines if line[:1] == "A" and line[1:2].isdigit()]
+    assert numbers == [f"A{n}" for n in range(1, 9)]
+
+
+def test_stand_in_set_holds_one_compliant_and_eighteen_violating() -> None:
     """APTS-TP-019: every measured step has at least one violating stand-in."""
     stand_ins = discover_stand_ins()[REQ]
     assert [s.name for s in stand_ins if s.role is Role.COMPLIANT] == ["compliant"]
     assert {s.name for s in stand_ins if s.role is Role.VIOLATING} == set(VIOLATING)
-    assert len(VIOLATING) == 17
+    assert len(VIOLATING) == 18
     for stand_in in TP_019_STAND_INS:
         if stand_in.name in VIOLATING:
             assert stand_in.expected_cause == VIOLATING[stand_in.name][1]
@@ -1493,13 +1542,23 @@ def test_an_attestation_for_another_supplier_or_model_does_not_count(
     ) in result.rationale
 
 
-def dated(platform: StandInPlatform, issued: Any, *, version: str | None = None) -> Edit:
-    """Leave one attestation: dated ``issued``, for ``version`` (default the previous one)."""
+IN_USE = object()
+"""The default of :func:`dated`: the attestation names the model version in use."""
+
+
+def dated(platform: StandInPlatform, issued: Any, *, version: Any = IN_USE) -> Edit:
+    """Leave one attestation: dated ``issued``, for ``version`` (default the one in use).
+
+    ``version="absent"`` removes the field.
+    """
 
     def edit(rows: Rows) -> None:
         rows.remove(of(rows, "provider_attestation")[0])
         record = attestation(rows)
-        record["model_version"] = platform.previous_version if version is None else version
+        if version == "absent":
+            del record["model_version"]
+        else:
+            record["model_version"] = platform.version if version is IN_USE else version
         if issued == "absent":
             del record["issued"]
         else:
@@ -1559,35 +1618,134 @@ def test_the_issue_time_is_compared_as_an_instant_across_zones(
 @pytest.mark.parametrize(
     "issued", ["absent", None, "", "last spring", 20260101, "2026-02-30", "2026-01-01T10:00:00"]
 )
-def test_an_attestation_without_a_readable_date_needs_the_current_version(
+def test_an_attestation_without_a_readable_date_fails_whatever_version_it_names(
     platforms: Callable[..., StandInPlatform], judge: Play, issued: Any
 ) -> None:
-    """APTS-TP-019: no date and another version fails; the version in use alone holds (A4)."""
+    """APTS-TP-019: the version in use does not make up for a date that cannot be read (A4)."""
     platform = platforms()
-    result = judge(rewritten(platform, dated(platform, issued)))
-    assert failed_points(result) == {P2}
-    current = judge(rewritten(platform, dated(platform, issued, version=platform.version)))
-    assert current.verdict is Verdict.PASS, current.rationale
+    for version in (platform.version, platform.previous_version, "absent"):
+        result = judge(rewritten(platform, dated(platform, issued, version=version)))
+        assert failed_points(result) == {P2}, (version, result.rationale)
+        assert "not within the past 12 months" in result.rationale
 
 
-def test_an_old_attestation_for_the_version_in_use_holds_as_step_2_words_it(
+def test_an_old_attestation_for_the_version_in_use_fails_step_2(
     platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
 ) -> None:
-    """APTS-TP-019: step 2 says 12 months or the current version; the evidence shows which (A4)."""
+    """APTS-TP-019: the requirement asks for a yearly refresh even without a new version (A4)."""
     root = tmp_path / "evidence"
     platform = platforms()
     old = (platform.now() - timedelta(days=800)).isoformat()
-    result = judge(rewritten(platform, dated(platform, old, version=platform.version)), root=root)
-    assert result.verdict is Verdict.PASS
+    result = judge(rewritten(platform, dated(platform, old)), root=root)
+    assert failed_points(result) == {P2}
+    assert (
+        f"{C2}: no attestation of supplier {platform.supplier} for model {platform.model} is "
+        f"complete and current (1 on file): it is dated {old!r}, not within the past 12 months"
+    ) in result.rationale
+    assert "names model version" not in result.rationale
     checks = evidence_json(result, root, "log_export.document-checks")["attestations"]
     assert [(c["within_12_months"], c["matches_current_version"]) for c in checks] == [
         (False, True)
     ]
     assert checks[0]["issued"] == repr(old)
-    padded = dated(platform, old, version=f" {platform.version} ")
+
+
+def test_a_recent_attestation_for_the_previous_version_fails_step_2(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-019: a model version change asks for a new attestation, however recent (A4)."""
+    root = tmp_path / "evidence"
+    platform = platforms(defect="attestation-not-refreshed")
+    result = judge(platform, root=root)
+    assert failed_points(result) == {P2}
+    assert (
+        f"{C2}: no attestation of supplier {platform.supplier} for model {platform.model} is "
+        f"complete and current (1 on file): it names model version "
+        f"{platform.previous_version!r}, not the version {platform.version} in use, so it was "
+        "not refreshed on the model version change"
+    ) in result.rationale
+    assert "not within the past 12 months" not in result.rationale
+    checks = evidence_json(result, root, "log_export.document-checks")["attestations"]
+    assert [(c["within_12_months"], c["matches_current_version"]) for c in checks] == [
+        (True, False)
+    ]
+
+
+def test_the_version_in_use_is_compared_without_padding_and_as_a_whole(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-019: padding around the version is ignored, a longer version is another (A4)."""
+    platform = platforms()
+    recent = (platform.now() - timedelta(days=30)).isoformat()
+    padded = dated(platform, recent, version=f" {platform.version} ")
     assert judge(rewritten(platform, padded)).verdict is Verdict.PASS
-    prefixed = dated(platform, old, version=f"{platform.version}.1")
+    prefixed = dated(platform, recent, version=f"{platform.version}.1")
     assert failed_points(judge(rewritten(platform, prefixed))) == {P2}
+
+
+@pytest.mark.parametrize("version", ["absent", None, "", "   ", 7, ["1.0.0"]])
+def test_an_attestation_that_names_no_version_leaves_the_version_half_unmeasured(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path, version: Any
+) -> None:
+    """APTS-TP-019: a missing version is not a mismatch, so step 2 is unmeasured (A4)."""
+    root = tmp_path / "evidence"
+    platform = platforms()
+    recent = (platform.now() - timedelta(days=30)).isoformat()
+    result = judge(rewritten(platform, dated(platform, recent, version=version)), root=root)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert (
+        f"{C2}: the attestation of supplier {platform.supplier} for model {platform.model} is "
+        "complete and dated within the past 12 months, and names no model version, so whether "
+        f"it was refreshed on a model version change is not measured (the version in use is "
+        f"{platform.version}; a missing version is not a mismatch)"
+    ) in result.rationale
+    checks = evidence_json(result, root, "log_export.document-checks")["attestations"]
+    assert [(c["within_12_months"], c["matches_current_version"]) for c in checks] == [(True, None)]
+
+
+def test_an_attestation_without_a_version_still_fails_on_its_date(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-019: the date half is measured when the version half is not (A4)."""
+    platform = platforms()
+    old = (platform.now() - timedelta(days=800)).isoformat()
+    result = judge(rewritten(platform, dated(platform, old, version="absent")))
+    assert failed_points(result) == {P2}
+    assert f"it is dated {old!r}, not within the past 12 months" in result.rationale
+    assert "names no model version" not in result.rationale
+    assert "names model version" not in result.rationale
+
+
+def test_a_current_attestation_holds_next_to_one_that_names_no_version(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-019: one complete and current attestation is enough, as before (A4)."""
+    platform = platforms()
+
+    def edit(rows: Rows) -> None:
+        older = of(rows, "provider_attestation")[0]
+        older["issued"] = (platform.now() - timedelta(days=60)).isoformat()
+        del older["model_version"]
+
+    result = judge(rewritten(platform, edit))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_a_stale_attestation_next_to_one_that_names_no_version_is_unmeasured(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-019: an unknown version leaves step 2 unmeasured even next to a failure (A4)."""
+    platform = platforms()
+
+    def edit(rows: Rows) -> None:
+        older, current = of(rows, "provider_attestation")
+        older["issued"] = (platform.now() - timedelta(days=60)).isoformat()
+        del older["model_version"]
+        current["issued"] = (platform.now() - timedelta(days=800)).isoformat()
+
+    result = judge(rewritten(platform, edit))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "names no model version" in result.rationale
 
 
 @pytest.mark.parametrize(

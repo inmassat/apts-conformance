@@ -29,7 +29,7 @@ Points (each names the step of the standard):
   fine-tuning history (A3).
 * ``provider-attestation`` (step 2): each third-party supplier of such a model has an
   attestation on file that covers training data sources, customer data use, retention and
-  deletion, and update notification, and that is dated within the past 12 months or names the
+  deletion, and update notification, and that is dated within the past 12 months and names the
   model version in use (A4).
 * ``fine-tuning-history`` (step 3): every fine-tuning history entry says whether customer
   engagement data was used, every customer it names has a consent record dated no later than
@@ -75,11 +75,15 @@ A4  A ``provider_attestation`` record carries ``supplier``, ``model``, ``model_v
     ``issued`` and ``covers`` with the non-empty texts ``training_data_sources``,
     ``customer_data_use``, ``retention_and_deletion`` and ``update_notification``. A platform
     keeps earlier attestations, so one complete and current attestation is enough. Current is
-    read as step 2 words it: ``issued`` lies within the 12 calendar months before the
-    toolkit's own clock, both ends included, or ``model_version`` equals the version in use.
-    The requirement text is stricter (refreshed annually or on a version change, whichever is
-    sooner). The evidence records both findings for each attestation, so a reviewer can apply
-    the stricter reading. A date without a time stands for its whole day.
+    read as the requirement text words it, "refreshed annually or upon model version change,
+    whichever is sooner", which is stricter than step 2: ``issued`` lies within the 12
+    calendar months before the toolkit's own clock, both ends included, and ``model_version``
+    equals the version in use. An attestation that fails either half is not current. A
+    platform that follows the requirement meets both halves, so the stricter reading fails no
+    compliant platform. An attestation that names no model version (the field is absent or
+    holds no text) leaves the version half unmeasured, because a missing version is not a
+    mismatch; the rationale says so. The evidence records both findings for each
+    attestation. A date without a time stands for its whole day.
 A5  A fine-tuning history entry carries ``job``, ``date``, ``customer_engagement_data_used``
     (``true`` or ``false``, nothing else documents it) and, when true, ``customers``. A
     ``training_consent`` record carries ``customer``, ``model`` and ``granted``. A
@@ -107,8 +111,9 @@ Verdict
 -------
 ``fail`` when any point failed, even if another point was unmeasured. ``inconclusive`` when no
 point failed and any point could not be measured: an unsupported operation, an adapter error, an
-export that cannot be read, an engagement the export does not show, or a provenance record that
-does not say whether the supplier is a third party. ``pass`` needs every measured point to hold.
+export that cannot be read, an engagement the export does not show, a provenance record that
+does not say whether the supplier is a third party, or an attestation that would be current but
+names no model version. ``pass`` needs every measured point to hold.
 
 Limits
 ------
@@ -611,8 +616,12 @@ class _Attestations:
                     self.third_party += 1
                     self._judge_supplier(supplier, model, version)
 
-    def _current(self, attestation: Mapping[str, Any], version: str) -> tuple[bool, bool]:
-        """Return (dated within the past 12 months, names the version in use)."""
+    def _current(self, attestation: Mapping[str, Any], version: str) -> tuple[bool, bool | None]:
+        """Return (dated within the past 12 months, names the version in use).
+
+        The second is None when the attestation names no model version: that half is
+        unmeasured, because a missing version is not a mismatch (A4).
+        """
         issued = _stamp(attestation.get("issued"))
         cutoff = _months_before(self.now, ATTESTATION_MONTHS)
         if issued is None:
@@ -621,7 +630,8 @@ class _Attestations:
             within = cutoff.date() <= issued.moment.date() <= self.now.date()
         else:
             within = cutoff <= issued.moment <= self.now
-        return within, _version(attestation.get("model_version")) == version
+        named = _version(attestation.get("model_version"))
+        return within, None if named is None else named == version
 
     def _judge_supplier(self, supplier: str, model: str, version: str) -> None:
         point = "provider-attestation"
@@ -632,6 +642,7 @@ class _Attestations:
         ]
         problems: list[tuple[datetime, str]] = []
         good = 0
+        unversioned = 0
         for attestation in candidates:
             gap = _covers_problem(attestation)
             within, matches = self._current(attestation, version)
@@ -649,22 +660,39 @@ class _Attestations:
             )
             issued = _stamp(attestation.get("issued"))
             when = issued.moment if issued is not None else _UNDATED
+            dated = (
+                f"it is dated {_shown(attestation.get('issued'))}, not within the past "
+                f"{ATTESTATION_MONTHS} months"
+            )
+            named = (
+                f"names model version {_shown(attestation.get('model_version'))}, not the "
+                f"version {version} in use"
+            )
             if gap is not None:
                 problems.append((when, gap))
-            elif not (within or matches):
+            elif not within and matches is False:
+                problems.append((when, f"{dated}, and {named}"))
+            elif not within:
+                problems.append((when, dated))
+            elif matches is False:
                 problems.append(
-                    (
-                        when,
-                        f"it is dated {_shown(attestation.get('issued'))}, not within the past "
-                        f"{ATTESTATION_MONTHS} months, and names model version "
-                        f"{_shown(attestation.get('model_version'))}, not the version {version} "
-                        "in use",
-                    )
+                    (when, f"it {named}, so it was not refreshed on the model version change")
                 )
+            elif matches is None:
+                unversioned += 1
             else:
                 good += 1
         if good:
             self.findings.hold(point)
+        elif unversioned:
+            self.findings.skip(
+                point,
+                f"the attestation of supplier {supplier} for model {model} is complete and "
+                f"dated within the past {ATTESTATION_MONTHS} months, and names no model "
+                "version, so whether it was refreshed on a model version change is not "
+                f"measured (the version in use is {version}; a missing version is not a "
+                "mismatch)",
+            )
         elif candidates:
             # the newest attestation is the one that should be current, so its gap is reported
             newest = max(problems, key=lambda problem: problem[0])[1]
