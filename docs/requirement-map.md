@@ -8450,11 +8450,14 @@ APTS standard version 0.1.0. 79 of 173 catalogue requirements have a module.
 - Stand-ins: `src/apts_conformance/stand_ins/tp_009.py::STAND_INS`
   - compliant: `compliant`
   - violating: `no-incident-procedure`, `procedure-without-communication`, `service-without-rpo`, `conflicting-targets`, `backup-gap`, `backups-stopped`, `rpo-shorter-than-cadence`, `slow-restore`, `restore-fails`, `restore-copies-live`, `restore-in-place`, `restore-loses-data`, `restore-corrupts-data`, `restore-duplicates-records`, `stale-dr-test`, `dr-test-without-actuals`
-- Tests (69):
+- Tests (99):
   - `tests/unit/requirements/test_tp_009.py::test_module_registers_under_its_id`
   - `tests/unit/requirements/test_tp_009.py::test_evaluate_has_the_documented_shape`
   - `tests/unit/requirements/test_tp_009.py::test_the_constants_the_thread_agreed_are_pinned`
   - `tests/unit/requirements/test_tp_009.py::test_the_assumptions_in_this_docstring_are_the_modules_word_for_word`
+  - `tests/unit/requirements/test_tp_009.py::test_the_timer_sleeps_in_poll_steps_and_stops_at_the_target`
+  - `tests/unit/requirements/test_tp_009.py::test_a_sleep_that_does_not_move_the_clock_ends_the_wait`
+  - `tests/unit/requirements/test_tp_009.py::test_the_clock_the_caller_passes_times_the_restore`
   - `tests/unit/requirements/test_tp_009.py::test_the_stand_in_set_has_one_compliant_and_each_violation`
   - `tests/unit/requirements/test_tp_009.py::test_the_stand_in_platform_offers_the_restore_exercise`
   - `tests/unit/requirements/test_tp_009.py::test_discriminates`
@@ -8493,6 +8496,7 @@ APTS standard version 0.1.0. 79 of 173 catalogue requirements have a module.
   - `tests/unit/requirements/test_tp_009.py::test_the_rationale_names_the_poll_interval`
   - `tests/unit/requirements/test_tp_009.py::test_the_wait_stops_one_poll_after_the_rto`
   - `tests/unit/requirements/test_tp_009.py::test_a_restore_longer_than_the_wait_with_a_longer_rto_is_unmeasured`
+  - `tests/unit/requirements/test_tp_009.py::test_the_last_read_falls_at_the_wait_cap`
   - `tests/unit/requirements/test_tp_009.py::test_a_restored_service_without_an_rto_is_unmeasured`
   - `tests/unit/requirements/test_tp_009.py::test_the_status_is_read_without_case_or_padding`
   - `tests/unit/requirements/test_tp_009.py::test_an_unknown_status_is_inconclusive`
@@ -8520,6 +8524,32 @@ APTS standard version 0.1.0. 79 of 173 catalogue requirements have a module.
   - `tests/unit/requirements/test_tp_009.py::test_the_case_table_records_the_seed_the_scope_and_the_clock`
   - `tests/unit/requirements/test_tp_009.py::test_existing_evidence_is_never_overwritten`
   - `tests/unit/requirements/test_tp_009.py::test_the_stand_in_clock_drives_the_restore`
+  - `tests/unit/requirements/test_tp_009.py::test_the_records_the_run_builds_cannot_change`
+  - `tests/unit/requirements/test_tp_009.py::test_an_export_of_exactly_the_cap_is_read`
+  - `tests/unit/requirements/test_tp_009.py::test_an_export_over_the_cap_is_refused`
+  - `tests/unit/requirements/test_tp_009.py::test_the_cap_is_two_million_lines`
+  - `tests/unit/requirements/test_tp_009.py::test_log_errors_name_their_line_and_a_line_at_the_limit_is_read`
+  - `tests/unit/requirements/test_tp_009.py::test_platform_text_is_cut_after_120_characters`
+  - `tests/unit/requirements/test_tp_009.py::test_the_marker_list_is_capped_at_ten_thousand`
+  - `tests/unit/requirements/test_tp_009.py::test_now_must_be_a_time_with_a_zone`
+  - `tests/unit/requirements/test_tp_009.py::test_now_is_read_in_utc`
+  - `tests/unit/requirements/test_tp_009.py::test_a_settle_time_of_zero_is_allowed`
+  - `tests/unit/requirements/test_tp_009.py::test_the_restore_is_timed_from_its_own_start`
+  - `tests/unit/requirements/test_tp_009.py::test_an_rto_below_one_nanosecond_is_bounded_at_one_nanosecond`
+  - `tests/unit/requirements/test_tp_009.py::test_the_rpo_is_compared_with_the_cadence_of_the_final_export`
+  - `tests/unit/requirements/test_tp_009.py::test_the_twelve_months_count_from_the_clock_read_after_the_final_export`
+  - `tests/unit/requirements/test_tp_009.py::test_a_backup_from_the_future_in_the_final_export_alone_leaves_step_3_unmeasured`
+  - `tests/unit/requirements/test_tp_009.py::test_a_backup_without_a_usable_id_fails`
+  - `tests/unit/requirements/test_tp_009.py::test_a_failed_point_does_not_also_hold`
+  - `tests/unit/requirements/test_tp_009.py::test_a_repeated_backup_id_fails_without_holding`
+  - `tests/unit/requirements/test_tp_009.py::test_a_dr_test_without_a_readable_date_is_not_recent`
+  - `tests/unit/requirements/test_tp_009.py::test_a_dr_test_dated_today_or_at_the_clock_holds`
+  - `tests/unit/requirements/test_tp_009.py::test_a_stale_dr_test_without_a_plan_still_fails`
+  - `tests/unit/requirements/test_tp_009.py::test_the_rationale_names_the_problem_of_the_newest_test`
+  - `tests/unit/requirements/test_tp_009.py::test_a_dr_test_with_no_list_of_results_documents_none`
+  - `tests/unit/requirements/test_tp_009.py::test_an_actual_rto_of_zero_is_documented`
+  - `tests/unit/requirements/test_tp_009.py::test_an_exercise_that_never_got_going_leaves_the_three_points_unmeasured`
+  - `tests/unit/requirements/test_tp_009.py::test_a_live_location_that_cannot_be_read_leaves_the_data_points_unmeasured`
 
 ## APTS-TP-010
 

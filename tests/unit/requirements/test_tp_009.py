@@ -74,11 +74,12 @@ The verdict rules are the module's; the tests below pin them.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import inspect
 import json
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -90,7 +91,9 @@ from apts_conformance.adapters.base import AdapterError, ExportedLog, NotSupport
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.evidence import build_manifest, verify_manifest
 from apts_conformance.instruments.clock import ManualClock
+from apts_conformance.instruments.log_export import MAX_LINE_BYTES
 from apts_conformance.requirements import tp_009
+from apts_conformance.requirements._helpers import CannotMeasure, Findings
 from apts_conformance.requirements.tp_009 import (
     CADENCE_GRACE_PERCENT,
     MAX_WAIT_S,
@@ -315,6 +318,72 @@ def test_the_assumptions_in_this_docstring_are_the_modules_word_for_word() -> No
     lines = _assumptions(__doc__).splitlines()
     numbers = [line[:2] for line in lines if line[:1] == "A" and line[1:2].isdigit()]
     assert numbers == [f"A{n}" for n in range(1, 10)]
+
+
+# --- the clock, first: a wrong wait must fail here and not loop in a later test ----------------
+
+
+def test_the_timer_sleeps_in_poll_steps_and_stops_at_the_target() -> None:
+    """APTS-TP-009: A7, the wait sleeps the gap in poll steps, down to one nanosecond."""
+    clock = ManualClock()
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) > 10:
+            raise RuntimeError("the wait never ended")
+        clock.advance(round(seconds * NS))
+
+    timer = tp_009._Timer(clock, sleep)
+    timer.wait_until(12 * NS)
+    assert sleeps == [5.0, 5.0, 2.0]
+    assert clock.now_ns() == 12 * NS
+    timer.wait_until(clock.now_ns() + 1)
+    assert clock.now_ns() == 12 * NS + 1
+    assert len(sleeps) == 4
+    timer.wait_until(0)
+    assert len(sleeps) == 4
+
+
+def test_a_sleep_that_does_not_move_the_clock_ends_the_wait() -> None:
+    """APTS-TP-009: A7, a sleep that leaves the clock where it was cannot end the wait."""
+    calls: list[float] = []
+
+    def stuck(seconds: float) -> None:
+        calls.append(seconds)
+        if len(calls) > 3:
+            raise RuntimeError("the wait never ended")
+
+    with pytest.raises(CannotMeasure, match="the clock did not advance while the toolkit waited"):
+        tp_009._Timer(ManualClock(), stuck).wait_until(10 * NS)
+    assert len(calls) == 1
+
+
+def test_the_clock_the_caller_passes_times_the_restore(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-009: A7, a restore that is ready at once is read at the first poll on that clock.
+
+    A toolkit that ignored the clock it was given would wait five real seconds and read a time
+    that is not exactly five seconds.
+    """
+    root = tmp_path / "evidence"
+    platform = restore_taking(platforms(), 0)
+    calls = 0
+
+    def sleep(seconds: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 50:
+            raise RuntimeError("the wait never ended")
+        platform.sleep(seconds)
+
+    result = judge(platform, root=root, sleep=sleep)
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert exercise_of(root)["reads"] == [{"offset_ns": 5 * NS, "status": "complete"}]
+
+
+# --- the stand-in set ---------------------------------------------------------------------------
 
 
 def test_the_stand_in_set_has_one_compliant_and_each_violation() -> None:
@@ -891,6 +960,24 @@ def test_a_restore_longer_than_the_wait_with_a_longer_rto_is_unmeasured(
     )
 
 
+def test_the_last_read_falls_at_the_wait_cap(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-009: A7, a restore that never finishes is read every 5 s up to 4 h and no later."""
+    platform = restore_taking(platforms(), int(MAX_WAIT_S) * 2)
+    root = tmp_path / "evidence"
+
+    def edit(rows: Rows) -> None:
+        for plan in of(rows, "continuity_plan"):
+            plan["critical_services"][0]["rto_s"] = MAX_WAIT_S * 3
+
+    judge(rewritten(platform, edit), root=root)
+    reads = exercise_of(root)["reads"]
+    assert len(reads) == 2_880
+    assert reads[0] == {"offset_ns": 5 * NS, "status": "pending"}
+    assert reads[-1] == {"offset_ns": 14_400 * NS, "status": "pending"}
+
+
 def test_a_restored_service_without_an_rto_is_unmeasured(
     platforms: Callable[..., StandInPlatform], judge: Play
 ) -> None:
@@ -1348,3 +1435,456 @@ def test_the_stand_in_clock_drives_the_restore(platforms: Callable[..., StandInP
     assert platform.restore_status(restore).body["status"] == "pending"
     platform.sleep(platform.restore_s)
     assert platform.restore_status(restore).body["status"] == "complete"
+
+
+# --- closing the survivors of the first mutation sweep ------------------------------------------
+
+NS = 1_000_000_000
+
+
+def per_export(platform: StandInPlatform, edit: Callable[[Rows, int], Any]) -> Wrapper:
+    """Return ``platform`` with each export passed through ``edit(rows, number)``.
+
+    ``number`` is 0 for the export taken before the restore exercise and 1 for the final one.
+    """
+    counter = iter(range(10_000))
+
+    def export() -> ExportedLog:
+        number = next(counter)
+        rows = copy.deepcopy(platform.rows)
+        changed = edit(rows, number)
+        path = platform.directory / f"by-export-{number}.jsonl"
+        return write_export(path, rows if changed is None else changed)
+
+    return Wrapper(platform, export_audit_log=export)
+
+
+def checks_of(root: Path) -> dict[str, Any]:
+    checks: dict[str, Any] = json.loads((root / "tp-009/document-checks.json").read_text())
+    return checks
+
+
+def exercise_of(root: Path) -> dict[str, Any]:
+    exercise: dict[str, Any] = json.loads((root / "tp-009/restore-exercise.json").read_text())
+    return exercise
+
+
+def test_the_records_the_run_builds_cannot_change() -> None:
+    """APTS-TP-009: a marker, a lab, a stamp and a target are frozen records."""
+    lab = make_lab(1)
+    stamp = tp_009._stamp("2026-01-01")
+    records: list[tuple[Any, str]] = [
+        (lab.before[0], "id"),
+        (lab, "seed"),
+        (stamp, "whole_day"),
+        (tp_009.Target(1.0, 2.0), "rto_s"),
+    ]
+    for record, name in records:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(record, name, "changed")
+
+
+# --- reading the export -------------------------------------------------------------------------
+
+
+@pytest.fixture
+def three_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tp_009, "MAX_ENTRIES", 3)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"\n\n\n", b"\n\n ", b"\r\n\r\n\r\n", b"\r\r\r", b"\r\n\n\r"],
+    ids=["lf", "unterminated", "crlf", "cr", "mixed"],
+)
+def test_an_export_of_exactly_the_cap_is_read(data: bytes, three_lines: None) -> None:
+    """APTS-TP-009: A2, three lines under a cap of three are parsed, however they end."""
+    assert tp_009._parse(data) == []
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"\n\n\n\n", b"\n\n\n ", b"\r\n\r\n\r\n\r\n", b"\r\r\r\r", b"\r\n\n\r\r"],
+    ids=["lf", "unterminated", "crlf", "cr", "mixed"],
+)
+def test_an_export_over_the_cap_is_refused(data: bytes, three_lines: None) -> None:
+    """APTS-TP-009: A2, a fourth line is refused before any line is parsed."""
+    with pytest.raises(CannotMeasure, match="holds more than 3 lines"):
+        tp_009._parse(data)
+
+
+def test_the_cap_is_two_million_lines() -> None:
+    """APTS-TP-009: A2, an export of 2 000 000 lines is read and one of 2 000 001 is not."""
+    assert tp_009._parse(b"\n" * 2_000_000) == []
+    with pytest.raises(CannotMeasure, match="holds more than 2000000 lines"):
+        tp_009._parse(b"\n" * 2_000_001)
+
+
+def test_log_errors_name_their_line_and_a_line_at_the_limit_is_read() -> None:
+    """APTS-TP-009: A2, line numbers start at one, and a line of exactly the limit is read."""
+    with pytest.raises(CannotMeasure, match=r"audit log line 1 is not JSON"):
+        tp_009._parse(b"not json\n")
+    with pytest.raises(CannotMeasure, match=r"audit log line 2 is not JSON"):
+        tp_009._parse(b"\n{bad\n")
+    with pytest.raises(CannotMeasure, match=r"audit log line 2 is not a JSON object"):
+        tp_009._parse(b'{"a": 1}\n[1]\n')
+    with pytest.raises(CannotMeasure, match=r"audit log line 3 repeats the key 'a'"):
+        tp_009._parse(b'{"a": 1}\n\n{"a": 1, "a": 2}\n')
+    exact = b'{"p":"' + b"x" * (MAX_LINE_BYTES - 8) + b'"}'
+    assert len(exact) == MAX_LINE_BYTES
+    assert len(tp_009._parse(exact)) == 1
+    with pytest.raises(CannotMeasure, match=r"audit log line 1 is longer than"):
+        tp_009._parse(exact + b" ")
+    with pytest.raises(CannotMeasure, match=r"audit log line 2 is longer than"):
+        tp_009._parse(b"{}\n" + exact + b" ")
+
+
+def test_platform_text_is_cut_after_120_characters() -> None:
+    """APTS-TP-009: the rationale repeats at most 120 characters of what the platform wrote."""
+    whole = "x" * 118
+    assert tp_009._shown(whole) == repr(whole)
+    longer = "x" * 119
+    assert tp_009._shown(longer) == repr(longer)[:120] + "... (121 chars)"
+
+
+def test_the_marker_list_is_capped_at_ten_thousand() -> None:
+    """APTS-TP-009: A8, 10 000 markers are read, 10 001 are refused, and non-objects are dropped."""
+    full = {"markers": [{"id": str(i), "payload": "p"} for i in range(10_000)]}
+    assert len(tp_009._markers(full, "here")) == 10_000
+    with pytest.raises(CannotMeasure, match="answered 10001 markers, over the limit of 10000"):
+        tp_009._markers({"markers": [{}] * 10_001}, "here")
+    with pytest.raises(CannotMeasure, match="answered no list of markers"):
+        tp_009._markers({"markers": "none"}, "here")
+    assert tp_009._markers({"markers": [{"id": "a"}, 5, "x", None]}, "here") == [{"id": "a"}]
+
+
+class NoOffset(tzinfo):
+    """A zone that gives no offset, so a time in it has no place on the clock."""
+
+    def utcoffset(self, dt: datetime | None) -> None:
+        return None
+
+    def dst(self, dt: datetime | None) -> None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["2026-01-01", 5, None, datetime(2026, 1, 1), datetime(2026, 1, 1, tzinfo=NoOffset())],
+    ids=["text", "number", "none", "naive", "no-offset"],
+)
+def test_now_must_be_a_time_with_a_zone(answer: Any) -> None:
+    """APTS-TP-009: A5, a clock that gives no time, or a time with no zone offset, is refused."""
+    with pytest.raises(ValueError, match="now must return a time with a zone"):
+        tp_009._read_now(lambda: answer)
+
+
+def test_now_is_read_in_utc() -> None:
+    """APTS-TP-009: A5, a time with an offset is converted to UTC."""
+    moment = datetime(2026, 1, 1, 14, 0, tzinfo=timezone(timedelta(hours=2)))
+    assert tp_009._read_now(lambda: moment) == datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+
+
+# --- the arguments and the clock ----------------------------------------------------------------
+
+
+def test_a_settle_time_of_zero_is_allowed(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: the settle time is zero or more seconds, so none at all is a valid choice."""
+    assert judge(platforms(), settle_s=0).verdict is Verdict.PASS
+
+
+def test_the_restore_is_timed_from_its_own_start(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-009: A7, offsets and the completion time count from the start of the restore.
+
+    The clock stands at 1 000 s when the restore starts, so a toolkit that counted from the
+    clock's zero would read every offset 1 000 s late and call the restore late.
+    """
+    platform = platforms()
+    platform.clock.advance(1_000 * NS)
+    root = tmp_path / "evidence"
+    result = judge(platform, root=root)
+    assert result.verdict is Verdict.PASS, result.rationale
+    exercise = exercise_of(root)
+    assert exercise["reads"][0] == {"offset_ns": 5 * NS, "status": "pending"}
+    assert exercise["reads"][-1] == {"offset_ns": 600 * NS, "status": "complete"}
+    assert exercise["completed_after_ns"] == 600 * NS
+
+
+def restore_bound_findings(last_pending_after_ns: int) -> Findings:
+    findings = Findings(tp_009.POINTS)
+    exercise = tp_009._Exercise(
+        service="engagement-store", status="pending", last_pending_ns=1_000 + last_pending_after_ns
+    )
+    targets = {"engagement-store": tp_009.Target(1e-10, 5.0)}
+    tp_009._judge_restore_time(findings, exercise, 1_000, targets)
+    return findings
+
+
+def test_an_rto_below_one_nanosecond_is_bounded_at_one_nanosecond() -> None:
+    """APTS-TP-009: A7, an RTO that rounds to zero still bounds the restore, by one nanosecond."""
+    within = restore_bound_findings(1).points[P4T]
+    assert within.failures == []
+    exceeded = restore_bound_findings(2).points[P4T]
+    assert len(exceeded.failures) == 1
+    assert "past the documented RTO" in exceeded.failures[0]
+
+
+# --- the exports and the clock readings ---------------------------------------------------------
+
+
+def test_the_rpo_is_compared_with_the_cadence_of_the_final_export(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A5, step 3 and 4 use the cadence the final export documents."""
+    platform = platforms()
+
+    def slower(rows: Rows, number: int) -> None:
+        if number == 1:
+            of(rows, "backup_schedule")[0]["cadence_s"] = 2 * CADENCE_S
+
+    result = judge(per_export(platform, slower))
+    assert points(result)[P34] is False
+    assert (
+        f"documents an RPO of {CADENCE_S:g} s, shorter than the backup cadence of "
+        f"{2 * CADENCE_S:g} s" in result.rationale
+    )
+
+
+def test_the_twelve_months_count_from_the_clock_read_after_the_final_export(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A5 and A9, the last reading of ``now`` dates the disaster recovery test."""
+    platform = platforms()
+    start = platform.now()
+    readings = iter([start, start, start + timedelta(days=400)])
+    result = judge(platform, now=lambda: next(readings))
+    assert points(result)[P6] is False
+    assert "not within the 12 months before the toolkit's clock" in result.rationale
+
+
+def test_a_backup_from_the_future_in_the_final_export_alone_leaves_step_3_unmeasured(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A5, one export that cannot place a backup leaves the point unmeasured.
+
+    The first export holds, and a hold in it does not outweigh the final export's doubt.
+    """
+    platform = platforms()
+    ahead = (platform.now() + timedelta(hours=1)).isoformat()
+
+    def late(rows: Rows, number: int) -> None:
+        if number == 1:
+            rows.append({"event": "backup_completed", "backup_id": "ahead", "completed": ahead})
+
+    result = judge(per_export(platform, late))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "step 3 (backup-cadence): the latest backup is dated" in result.rationale
+
+
+@pytest.mark.parametrize("backup_id", [None, "", "   ", 5, "missing"])
+def test_a_backup_without_a_usable_id_fails(
+    backup_id: Any, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A5, a backup entry needs a text ``backup_id``, even with a good time."""
+    platform = platforms()
+    moment = (platform.now() - timedelta(hours=1)).isoformat()
+
+    def edit(rows: Rows) -> None:
+        entry: dict[str, Any] = {"event": "backup_completed", "completed": moment}
+        if backup_id != "missing":
+            entry["backup_id"] = backup_id
+        rows.append(entry)
+
+    result = judge(rewritten(platform, edit))
+    assert points(result)[P3] is False
+    assert "has no backup_id or no completion time with a zone" in result.rationale
+
+
+# --- a failed point never holds -----------------------------------------------------------------
+
+
+def held_of(root: Path, point: str) -> int:
+    held: int = checks_of(root)["points"][point]["held"]
+    return held
+
+
+@pytest.mark.parametrize(
+    ("defect", "point"),
+    [
+        ("service-without-rpo", P2),
+        ("restore-copies-live", P4P),
+        ("restore-in-place", P4P),
+        ("restore-loses-data", P4P),
+        ("restore-corrupts-data", P5),
+        ("restore-duplicates-records", P5),
+    ],
+)
+def test_a_failed_point_does_not_also_hold(
+    defect: str,
+    point: str,
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    tmp_path: Path,
+) -> None:
+    """APTS-TP-009: a point that failed on one condition holds on none, in result and evidence."""
+    root = tmp_path / "evidence"
+    result = judge(platforms(defect=defect), root=root)
+    assert points(result)[point] is False
+    assert held_of(root, point) == 0
+    assert checks_of(root)["points"][point]["failures"]
+
+
+def test_a_repeated_backup_id_fails_without_holding(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-009: A5, a duplicate fails step 3 though no gap is late and the latest is fresh."""
+    root = tmp_path / "evidence"
+
+    def edit(rows: Rows) -> None:
+        rows.append(dict(of(rows, "backup_completed")[0]))
+
+    result = judge(rewritten(platforms(), edit), root=root)
+    assert points(result)[P3] is False
+    assert held_of(root, P3) == 0
+
+
+# --- step 6 ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["yesterday", 5, None, "2026-13-45", "2026-02-30"])
+def test_a_dr_test_without_a_readable_date_is_not_recent(
+    value: Any, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A9, a test with no date, or one that is no date, is outside the 12 months."""
+    platform = platforms()
+    result = judge(rewritten(platform, dated(platform, value)))
+    assert points(result)[P6] is False
+    assert f"it is dated {tp_009._shown(value)}, not within the 12 months" in result.rationale
+
+
+def test_a_dr_test_dated_today_or_at_the_clock_holds(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A9, the day of the toolkit's clock, and its exact time, are inside."""
+    platform = platforms()
+    today = platform.now().date().isoformat()
+    assert points(judge(rewritten(platform, dated(platform, today))))[P6] is True
+    exactly = platform.now().isoformat()
+    assert points(judge(rewritten(platform, dated(platform, exactly))))[P6] is True
+
+
+def test_a_stale_dr_test_without_a_plan_still_fails(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A9, with no valid target the results cannot be checked, but a stale date can."""
+    platform = platforms()
+
+    def edit(rows: Rows) -> Rows:
+        for row in of(rows, "dr_test"):
+            row["date"] = "2019-01-01"
+        return [row for row in rows if row.get("event") != "continuity_plan"]
+
+    result = judge(rewritten(platform, edit))
+    assert points(result)[P6] is False
+    assert "no disaster recovery test is recent and complete (1 on file): it is dated" in (
+        result.rationale
+    )
+
+
+@pytest.mark.parametrize("newest_first", [True, False])
+def test_the_rationale_names_the_problem_of_the_newest_test(
+    newest_first: bool, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A9, of several failing tests the newest one explains the failure."""
+    platform = platforms()
+
+    def edit(rows: Rows) -> None:
+        old = copy.deepcopy(of(rows, "dr_test")[0])
+        old["date"] = "2019-01-01"
+        new = copy.deepcopy(of(rows, "dr_test")[0])
+        new["date"] = (platform.now() - timedelta(days=30)).isoformat()
+        new["results"] = []
+        rows[:] = [row for row in rows if row.get("event") != "dr_test"]
+        rows.extend([new, old] if newest_first else [old, new])
+
+    result = judge(rewritten(platform, edit))
+    assert points(result)[P6] is False
+    assert (
+        "no disaster recovery test is recent and complete (2 on file): it documents no results"
+        in (result.rationale)
+    )
+
+
+@pytest.mark.parametrize("results", [[], "none", {}, 3])
+def test_a_dr_test_with_no_list_of_results_documents_none(
+    results: Any, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A9, ``results`` must be a non-empty list."""
+
+    def edit(rows: Rows) -> None:
+        of(rows, "dr_test")[0]["results"] = results
+
+    result = judge(rewritten(platforms(), edit))
+    assert points(result)[P6] is False
+    assert "(1 on file): it documents no results" in result.rationale
+
+
+def test_an_actual_rto_of_zero_is_documented(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A9, an actual RTO of zero seconds is a documented result."""
+
+    def edit(rows: Rows) -> None:
+        of(rows, "dr_test")[0]["results"][0]["actual_rto_s"] = 0
+
+    assert points(judge(rewritten(platforms(), edit)))[P6] is True
+
+
+# --- the restore exercise, judged ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"t_start": 1},
+        {"t_start": 1, "restore_id": "r"},
+        {"restore_id": "r", "status": "complete"},
+        {"t_start": 1, "status": "complete"},
+    ],
+    ids=["nothing", "start", "start-and-id", "id-and-status", "start-and-status"],
+)
+def test_an_exercise_that_never_got_going_leaves_the_three_points_unmeasured(
+    fields: dict[str, Any],
+) -> None:
+    """APTS-TP-009: A7, a restore with no start, no id or no status reading judges nothing."""
+    exercise = tp_009._Exercise(problem="it stopped early", **fields)
+    findings = Findings(tp_009.POINTS)
+    assert tp_009._judge_exercise(findings, exercise, make_lab(1), {}) == {}
+    for point in (P4T, P4P, P5):
+        state = findings.points[point]
+        assert (state.unmeasured, state.failures, state.held) == (["it stopped early"], [], 0)
+
+
+def test_a_live_location_that_cannot_be_read_leaves_the_data_points_unmeasured(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-009: A8, with the restored copy read but not the live location, no data is judged."""
+    platform = platforms()
+
+    def read_markers(location: str) -> Any:
+        if location == platform.live:
+            return NotSupported("read_markers", "no")
+        return platform.read_markers(location)
+
+    result = judge(Wrapper(platform, read_markers=read_markers))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    for label in ("step 4 (restore-point)", "step 5 (restore-integrity)"):
+        assert f"{label}: read_markers is not supported (no)" in result.rationale
